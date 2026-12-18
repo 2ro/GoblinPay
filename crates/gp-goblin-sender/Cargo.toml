@@ -14,11 +14,13 @@ license.workspace = true
 [dependencies]
 # Goblin's actual wallet stack (grin-wallet fork + vendored grin node
 # crates), as renamed path dependencies. Requires the goblin checkout as a
-# sibling of the GoblinPay directory.
+# sibling of the GoblinPay directory. Goblin moved its vendored grin node
+# crates from goblin/node/* to goblin/wallet/grin/* (the GRIM v0.3.8 layout,
+# Goblin build 173); the wallet crates stay at goblin/wallet/*.
 goblin_libwallet = { package = "grin_wallet_libwallet", path = "../../../goblin/wallet/libwallet" }
 goblin_impls = { package = "grin_wallet_impls", path = "../../../goblin/wallet/impls" }
-goblin_core = { package = "grin_core", path = "../../../goblin/node/core" }
-goblin_keychain = { package = "grin_keychain", path = "../../../goblin/node/keychain" }
-goblin_util = { package = "grin_util", path = "../../../goblin/node/util" }
+goblin_core = { package = "grin_core", path = "../../../goblin/wallet/grin/core" }
+goblin_keychain = { package = "grin_keychain", path = "../../../goblin/wallet/grin/keychain" }
+goblin_util = { package = "grin_util", path = "../../../goblin/wallet/grin/util" }
 rand = "0.6"
 serde_json = { workspace = true }

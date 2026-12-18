@@ -1,6 +1,6 @@
 //! Milestone-2 gate helper: the SENDER half of the slatepack round-trip,
 //! running Goblin's actual wallet stack (the grin-wallet fork vendored at
-//! goblin/wallet over grin_core 5.4.1).
+//! goblin/wallet over its vendored grin node crates at goblin/wallet/grin).
 //!
 //! Two subcommands, driven by gp-wallet/tests/goblin_roundtrip.rs:
 //!

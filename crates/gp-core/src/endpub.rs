@@ -45,8 +45,12 @@ pub struct UserBalance {
     pub user_id: String,
     pub epoch: i64,
     pub endpub: String,
-    /// Total received nanogrin credited to this user.
+    /// Nanogrin credited to this user that has reached the required
+    /// confirmation depth.
     pub balance: i64,
+    /// Nanogrin received for this user but not yet at that depth. The payer may
+    /// still never broadcast it, so it must not be paid out.
+    pub pending: i64,
 }
 
 /// Create a user (id auto-generated when `id` is `None`) and assign their
@@ -228,8 +232,12 @@ pub async fn user_for_pubkey(
     Ok(row)
 }
 
-/// Every user with their current endpub and running received balance.
-pub async fn list_with_balances(pool: &SqlitePool) -> Result<Vec<UserBalance>, sqlx::Error> {
+/// Every user with their current endpub and running balance: payments at
+/// `confirmations_required` or deeper count as `balance`, the rest as `pending`.
+pub async fn list_with_balances(
+    pool: &SqlitePool,
+    confirmations_required: i64,
+) -> Result<Vec<UserBalance>, sqlx::Error> {
     let users = sqlx::query_as::<_, User>(
         "SELECT id, rotate_interval, epoch, last_rotated_at, created_at FROM user \
          ORDER BY created_at DESC",
@@ -242,16 +250,21 @@ pub async fn list_with_balances(pool: &SqlitePool) -> Result<Vec<UserBalance>, s
             .await?
             .map(|e| e.pubkey)
             .unwrap_or_default();
-        let balance: i64 =
-            sqlx::query_scalar("SELECT COALESCE(SUM(amount), 0) FROM payment WHERE user_id = ?1")
-                .bind(&user.id)
-                .fetch_one(pool)
-                .await?;
+        let (balance, pending): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(CASE WHEN confirmations >= ?2 THEN amount ELSE 0 END), 0), \
+                    COALESCE(SUM(CASE WHEN confirmations >= ?2 THEN 0 ELSE amount END), 0) \
+             FROM payment WHERE user_id = ?1",
+        )
+        .bind(&user.id)
+        .bind(confirmations_required)
+        .fetch_one(pool)
+        .await?;
         out.push(UserBalance {
             user_id: user.id,
             epoch: user.epoch,
             endpub,
             balance,
+            pending,
         });
     }
     Ok(out)

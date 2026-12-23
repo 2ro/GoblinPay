@@ -246,7 +246,7 @@ async fn receive_tx(
         None,
         "",
         None,
-        MatchMode::Amount,
+        crate::record::MatchTarget::Infer(MatchMode::Amount),
         webhook.as_ref(),
     )
     .await;
@@ -268,6 +268,11 @@ async fn receive_tx(
         // An amount mismatch is left as it was before this lane: the reply still
         // goes back, unlike the Nostr and paste paths. Reported, not changed.
         Ok(crate::record::PersistOutcome::Rejected(_)) => {}
+        // Its invoice was paid by someone else in the meantime: withhold the S2
+        // so the payer cannot broadcast a payment that has no order.
+        Ok(crate::record::PersistOutcome::InvoiceClosed) => {
+            return err(id, -32602, "invoice is no longer awaiting payment");
+        }
     }
 
     ok(id, serde_json::to_value(out_slate).unwrap())

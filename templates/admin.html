@@ -29,10 +29,10 @@
       <p class="hint">No tenant users yet.</p>
     {% else %}
     <table>
-      <thead><tr><th>User</th><th>Endpub (npub)</th><th>Epoch</th><th>Balance (GRIN)</th></tr></thead>
+      <thead><tr><th>User</th><th>Endpub (npub)</th><th>Epoch</th><th>Confirmed balance (GRIN)</th><th>Pending (GRIN)</th></tr></thead>
       <tbody>
       {% for b in balances %}
-        <tr><td>{{ b.user_id }}</td><td class="mono">{{ b.npub }}</td><td>{{ b.epoch }}</td><td>{{ b.balance_grin }}</td></tr>
+        <tr><td>{{ b.user_id }}</td><td class="mono">{{ b.npub }}</td><td>{{ b.epoch }}</td><td>{{ b.balance_grin }}</td><td>{{ b.pending_grin }}</td></tr>
       {% endfor %}
       </tbody>
     </table>

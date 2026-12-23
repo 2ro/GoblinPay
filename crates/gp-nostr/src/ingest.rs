@@ -28,8 +28,15 @@ use crate::{
 const RATE_PER_SENDER_PER_HOUR: usize = 10;
 /// Global ceiling on gift-wrap decrypt attempts per minute across ALL
 /// senders (Goblin's fresh-keypair-spam bound: the per-sender limit only
-/// applies after the expensive decrypt reveals the sender).
-const GLOBAL_UNWRAP_PER_MIN: usize = 120;
+/// applies after the expensive decrypt reveals the sender). Set well above
+/// Goblin's 120: a till shares this one budget between all its customers, and an
+/// unwrap costs around a millisecond.
+const GLOBAL_UNWRAP_PER_MIN: usize = 600;
+/// Cap on rate-limited wraps held until their window reopens. A wrap is at most
+/// 64 KiB, so this bounds the memory at about 128 MiB in the worst case.
+const DEFERRED_CAP: usize = 2_000;
+/// How many of those one known sender may hold, so a single key cannot fill it.
+const DEFERRED_PER_SENDER: usize = 20;
 /// Cap on remembered rate-limiter senders before pruning.
 const RATE_MAP_CAP: usize = 10_000;
 /// Cap on remembered dedupe markers before pruning.
@@ -74,6 +81,16 @@ struct RetryEntry {
     /// Failures so far (1 after the first).
     attempts: u32,
     /// Unix seconds the retry becomes due.
+    next_at: i64,
+}
+
+/// A rate-limited wrap waiting for its window to reopen.
+#[derive(Debug)]
+struct DeferredEntry {
+    event: Event,
+    /// Known only when the per-sender limit (after the unwrap) stopped it.
+    sender: Option<String>,
+    /// Unix seconds the window reopens.
     next_at: i64,
 }
 
@@ -142,7 +159,8 @@ pub enum IngestOutcome {
     },
     /// Dropped permanently (marked processed).
     Dropped(&'static str),
-    /// Rate limited — NOT marked processed, a legitimate burst retries later.
+    /// Rate limited — NOT marked processed; held in process and re-run once the
+    /// window reopens (see [`Ingest::due_retries`]).
     RateLimited,
     /// Transient receive failure — NOT marked processed, the next catch-up
     /// retries (an incoming payment is never silently lost on a hiccup).
@@ -169,6 +187,9 @@ pub struct Ingest<R> {
     /// already in the SDK's memory database is saved-and-silent, no
     /// `RelayPoolNotification::Event`), so nothing else would ever re-offer it.
     retry: Mutex<HashMap<String, RetryEntry>>,
+    /// Wraps stopped by a rate limit, keyed by wrap id. Held for the same reason
+    /// as `retry`: nothing else would ever re-offer them.
+    deferred: Mutex<HashMap<String, DeferredEntry>>,
 }
 
 impl<R: SlatepackReceiver> Ingest<R> {
@@ -189,6 +210,7 @@ impl<R: SlatepackReceiver> Ingest<R> {
             seen: Mutex::new(HashMap::new()),
             rate: Mutex::new(HashMap::new()),
             retry: Mutex::new(HashMap::new()),
+            deferred: Mutex::new(HashMap::new()),
         }
     }
 
@@ -254,7 +276,8 @@ impl<R: SlatepackReceiver> Ingest<R> {
         }
         // 2.5 Global decrypt ceiling (fresh-keypair spam bound). Not marked
         // processed — a genuine backlog re-attempts once the window reopens.
-        if !self.allow_global_unwrap() {
+        if let Err(next_at) = self.allow_global_unwrap() {
+            self.defer(event, None, next_at);
             return IngestOutcome::RateLimited;
         }
         // 2.7 Resolve WHICH of our identities this wrap addresses, from its
@@ -313,7 +336,8 @@ impl<R: SlatepackReceiver> Ingest<R> {
         }
         // 5. Rate limit per sender. Deliberately NOT marked processed:
         //    legitimate bursts can retry later (Goblin's rule).
-        if !self.allow_sender(&sender_hex) {
+        if let Err(next_at) = self.allow_sender(&sender_hex) {
+            self.defer(event, Some(&sender_hex), next_at);
             warn!("ingest: rate limited sender {}…", &sender_hex[..8]);
             return IngestOutcome::RateLimited;
         }
@@ -372,6 +396,39 @@ impl<R: SlatepackReceiver> Ingest<R> {
         }
     }
 
+    /// Hold a rate-limited wrap until `next_at`. Bounded overall and per sender;
+    /// past either bound the wrap is dropped and named, and only a service
+    /// restart will see it again.
+    fn defer(&self, event: &Event, sender: Option<&str>, next_at: i64) {
+        let id = event.id.to_hex();
+        let mut deferred = self.deferred.lock().expect("deferred lock");
+        let from_sender = match sender {
+            Some(s) => deferred
+                .values()
+                .filter(|e| e.sender.as_deref() == Some(s))
+                .count(),
+            None => 0,
+        };
+        if !deferred.contains_key(&id)
+            && (deferred.len() >= DEFERRED_CAP || from_sender >= DEFERRED_PER_SENDER)
+        {
+            warn!(
+                "ingest: too many rate-limited wraps waiting, dropping {}…; \
+                 a service restart re-fetches it",
+                &id[..8]
+            );
+            return;
+        }
+        deferred.insert(
+            id,
+            DeferredEntry {
+                event: event.clone(),
+                sender: sender.map(str::to_string),
+                next_at,
+            },
+        );
+    }
+
     /// Queue (or re-queue) a wrap for an in-process retry, with a doubling
     /// backoff and a hard ceiling. Full queue or ceiling reached: it is dropped
     /// and named, and only a service restart (whose catch-up fetch re-reads the
@@ -407,12 +464,14 @@ impl<R: SlatepackReceiver> Ingest<R> {
         );
     }
 
-    /// Wraps whose retry backoff has elapsed, for the service loop to re-run
-    /// through [`Ingest::handle_wrap`]. An entry the pipeline has since settled
+    /// Wraps whose retry backoff or rate-limit wait has elapsed, for the service
+    /// loop to re-run through [`Ingest::handle_wrap`]. An entry the pipeline has since settled
     /// (the wrap is marked processed) is discarded rather than re-run.
     ///
     /// Entries stay queued across a take: a repeat failure only bumps their
     /// attempt count, and success marks the wrap so the next call clears it.
+    /// Rate-limited wraps leave their queue here, longest wait first; one that is
+    /// limited again simply rejoins it.
     pub fn due_retries(&self, now: i64) -> Vec<Event> {
         let candidates: Vec<(String, Event)> = {
             let retry = self.retry.lock().expect("retry lock");
@@ -443,7 +502,29 @@ impl<R: SlatepackReceiver> Ingest<R> {
                 retry.remove(&id);
             }
         }
+        due.extend(self.take_due_deferred(now));
         due
+    }
+
+    /// Take the rate-limited wraps whose window has reopened, in queue order.
+    fn take_due_deferred(&self, now: i64) -> Vec<Event> {
+        let mut deferred = self.deferred.lock().expect("deferred lock");
+        let mut ready: Vec<(i64, String)> = deferred
+            .iter()
+            .filter(|(_, e)| e.next_at <= now)
+            .map(|(id, e)| (e.next_at, id.clone()))
+            .collect();
+        ready.sort_unstable();
+        ready
+            .into_iter()
+            .filter_map(|(_, id)| deferred.remove(&id))
+            .map(|e| e.event)
+            .collect()
+    }
+
+    /// How many rate-limited wraps are waiting (observability + tests).
+    pub fn deferred_queued(&self) -> usize {
+        self.deferred.lock().expect("deferred lock").len()
     }
 
     /// How many wraps are queued for retry (observability + tests).
@@ -483,33 +564,34 @@ impl<R: SlatepackReceiver> Ingest<R> {
         self.seen.lock().expect("seen lock").len()
     }
 
-    /// Sliding-window per-sender rate limiter (Goblin's `allow_sender`).
-    fn allow_sender(&self, sender: &str) -> bool {
+    /// Sliding-window per-sender rate limiter (Goblin's `allow_sender`). `Err`
+    /// carries the unix second the window next has room.
+    fn allow_sender(&self, sender: &str) -> Result<(), i64> {
         let now = unix_time();
         let mut rate = self.rate.lock().expect("rate lock");
         let hits = rate.entry(sender.to_string()).or_default();
         hits.retain(|t| now - *t < 3600);
         if hits.len() >= RATE_PER_SENDER_PER_HOUR {
-            return false;
+            return Err(hits[0] + 3600);
         }
         hits.push(now);
         if rate.len() > RATE_MAP_CAP {
             rate.retain(|_, v| v.iter().any(|t| now - *t < 3600));
         }
-        true
+        Ok(())
     }
 
-    /// Global unwrap ceiling (Goblin's `allow_global_unwrap`).
-    fn allow_global_unwrap(&self) -> bool {
+    /// Global unwrap ceiling (Goblin's `allow_global_unwrap`); `Err` as above.
+    fn allow_global_unwrap(&self) -> Result<(), i64> {
         let now = unix_time();
         let mut rate = self.rate.lock().expect("rate lock");
         let hits = rate.entry("\0global".to_string()).or_default();
         hits.retain(|t| now - *t < 60);
         if hits.len() >= GLOBAL_UNWRAP_PER_MIN {
-            return false;
+            return Err(hits[0] + 60);
         }
         hits.push(now);
-        true
+        Ok(())
     }
 }
 
@@ -581,6 +663,16 @@ mod tests {
         calls: StdMutex<usize>,
         last_recipient: StdMutex<Option<String>>,
         last_memo: StdMutex<Option<String>>,
+    }
+
+    impl Ingest<StubReceiver> {
+        /// Pretend a rate window's hits happened `secs` earlier.
+        fn age_rate_window(&self, key: &str, secs: i64) {
+            let mut rate = self.rate.lock().unwrap();
+            for t in rate.get_mut(key).unwrap() {
+                *t -= secs;
+            }
+        }
     }
 
     impl StubReceiver {
@@ -810,6 +902,84 @@ mod tests {
             IngestOutcome::RateLimited
         ));
         assert_eq!(ingest.receiver().calls(), RATE_PER_SENDER_PER_HOUR);
+
+        // It is held, not lost: due once the hour is up, and received then.
+        assert_eq!(ingest.deferred_queued(), 1);
+        let now = unix_time();
+        assert!(ingest.due_retries(now + 60).is_empty());
+        ingest.age_rate_window(&payer.public_key().to_hex(), 3600);
+        let due = ingest.due_retries(now + 3600);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, wrap.id);
+        ingest
+            .receiver()
+            .outcomes
+            .lock()
+            .unwrap()
+            .push(Ok(ReceivedPayment {
+                slate_id: "slate-late".into(),
+                amount: 1,
+                s2_armor: "BEGINSLATEPACK. r. ENDSLATEPACK.".into(),
+            }));
+        assert!(matches!(
+            ingest.handle_wrap(&due[0]).await,
+            IngestOutcome::Received { .. }
+        ));
+        assert_eq!(ingest.deferred_queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_flood_defers_a_payment_instead_of_losing_it() {
+        let payer = Keys::generate();
+        let server = Keys::generate();
+        let ingest = Ingest::new(
+            server.clone(),
+            StubReceiver::new(vec![Ok(ReceivedPayment {
+                slate_id: "slate-real".into(),
+                amount: 1,
+                s2_armor: "BEGINSLATEPACK. r. ENDSLATEPACK.".into(),
+            })]),
+        );
+        // Somebody else has used up the whole shared budget.
+        while ingest.allow_global_unwrap().is_ok() {}
+        let wrap = payment_wrap(&payer, &server, crate::wrap::WrapVersion::V2);
+        assert!(matches!(
+            ingest.handle_wrap(&wrap).await,
+            IngestOutcome::RateLimited
+        ));
+        assert_eq!(ingest.receiver().calls(), 0);
+
+        ingest.age_rate_window("\0global", 60);
+        let due = ingest.due_retries(unix_time() + 60);
+        assert_eq!(due.len(), 1);
+        assert!(matches!(
+            ingest.handle_wrap(&due[0]).await,
+            IngestOutcome::Received { .. }
+        ));
+    }
+
+    #[test]
+    fn the_deferred_queue_is_bounded_overall_and_per_sender() {
+        let ingest = Ingest::new(Keys::generate(), StubReceiver::new(vec![]));
+        let signed = EventBuilder::new(Kind::GiftWrap, "wrap")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        // Only the id matters here, and signing thousands of events is slow.
+        let event = |i: usize| {
+            let mut event = signed.clone();
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&i.to_be_bytes());
+            event.id = nostr_sdk::EventId::from_byte_array(id);
+            event
+        };
+        for i in 0..DEFERRED_PER_SENDER + 5 {
+            ingest.defer(&event(i), Some(ALICE), 0);
+        }
+        assert_eq!(ingest.deferred_queued(), DEFERRED_PER_SENDER);
+        for i in 0..DEFERRED_CAP + 5 {
+            ingest.defer(&event(10_000 + i), None, 0);
+        }
+        assert_eq!(ingest.deferred_queued(), DEFERRED_CAP);
     }
 
     #[test]

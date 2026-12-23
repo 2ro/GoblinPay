@@ -67,6 +67,29 @@ pub struct MatchResult {
     /// `invoice_id` still resolves, but nothing transitioned). Callers hang
     /// once-per-settlement side effects off this, never off `invoice_id` alone.
     pub newly_paid: bool,
+    /// The payment names an invoice that is expired or already paid by another
+    /// payment. It is then refused like an amount mismatch: accepting it would
+    /// take the payer's money with no order to put it against.
+    pub invoice_closed: bool,
+}
+
+impl MatchResult {
+    fn closed() -> MatchResult {
+        MatchResult {
+            invoice_closed: true,
+            ..MatchResult::default()
+        }
+    }
+}
+
+/// What one matching mode found for a payment.
+enum Candidate {
+    /// An open, unexpired invoice.
+    Payable(String),
+    /// The payment names an invoice that can no longer be paid.
+    Closed,
+    /// Nothing in this mode.
+    None,
 }
 
 /// Resolve `incoming` against the open invoices and endpubs, mark a matched
@@ -84,20 +107,71 @@ pub async fn match_payment(
         .await?
         .map(|(user, _epoch)| user);
 
-    // Invoice resolution, first hit wins across the three scoped modes.
-    let invoice_id = resolve_derived(pool, default, incoming.recipient_hex).await?;
-    let invoice_id = match invoice_id {
-        Some(id) => Some(id),
-        None => match incoming.memo {
-            Some(memo) => resolve_memo(pool, default, memo).await?,
-            None => None,
-        },
-    };
-    let invoice_id = match invoice_id {
-        Some(id) => Some(id),
-        None => resolve_amount(pool, default, incoming.amount).await?,
-    };
+    // A replay of the slate that already paid an invoice is never refused.
+    let replay = settled_an_invoice(pool, incoming.slate_id).await?;
 
+    // Invoice resolution, first hit wins across the three scoped modes.
+    let mut found = resolve_derived(pool, default, incoming.recipient_hex).await?;
+    if matches!(found, Candidate::None) {
+        if let Some(memo) = incoming.memo {
+            found = resolve_memo(pool, default, memo).await?;
+            // A payment to a tenant's endpub stands on its own: its free-text
+            // memo naming an expired order is no reason to refuse it.
+            if user_id.is_some() && matches!(found, Candidate::Closed) {
+                found = Candidate::None;
+            }
+        }
+    }
+    let invoice_id = match found {
+        Candidate::Payable(id) => Some(id),
+        Candidate::Closed if !replay => return Ok(MatchResult::closed()),
+        Candidate::Closed | Candidate::None => {
+            resolve_amount(pool, default, incoming.amount).await?
+        }
+    };
+    settle(pool, invoice_id, user_id, incoming).await
+}
+
+/// Settle one KNOWN invoice with `incoming`: the payer paid on that invoice's
+/// own checkout page, so there is nothing to infer from the amount or memo.
+/// Refused when the invoice is no longer payable or the amount is not exact.
+pub async fn match_payment_to_invoice(
+    pool: &SqlitePool,
+    invoice_id: &str,
+    incoming: &IncomingPayment<'_>,
+) -> Result<MatchResult, sqlx::Error> {
+    let payable: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM invoice WHERE id = ?1 AND status = 'open' \
+           AND (expiry IS NULL OR expiry > strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+    )
+    .bind(invoice_id)
+    .fetch_optional(pool)
+    .await?;
+    if payable.is_none() && !settled_an_invoice(pool, incoming.slate_id).await? {
+        return Ok(MatchResult::closed());
+    }
+    settle(pool, payable, None, incoming).await
+}
+
+/// Whether this slate is the one that already paid some invoice.
+async fn settled_an_invoice(pool: &SqlitePool, slate_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM payment p JOIN invoice i ON i.id = p.invoice_id \
+         WHERE p.id = ?1 AND i.paid_payment_id = ?1)",
+    )
+    .bind(slate_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Apply the amount guard, mark the resolved invoice paid, and link the
+/// payment row to whatever it resolved to.
+async fn settle(
+    pool: &SqlitePool,
+    invoice_id: Option<String>,
+    user_id: Option<String>,
+    incoming: &IncomingPayment<'_>,
+) -> Result<MatchResult, sqlx::Error> {
     // Amount binding (money-path guard): a resolved invoice that carries an
     // exact expected amount must be paid in full — no under-, no overpayment.
     // Amount-mode already resolved on the exact amount, but derived/memo mode
@@ -116,13 +190,11 @@ pub async fn match_payment(
             let expected = expected.max(0) as u64;
             if incoming.amount != expected {
                 return Ok(MatchResult {
-                    invoice_id: None,
-                    user_id: None,
                     amount_mismatch: Some(AmountMismatch {
                         expected,
                         received: incoming.amount,
                     }),
-                    newly_paid: false,
+                    ..MatchResult::default()
                 });
             }
         }
@@ -131,6 +203,10 @@ pub async fn match_payment(
     let mut newly_paid = false;
     if let Some(id) = &invoice_id {
         newly_paid = invoice::mark_paid(pool, id, incoming.slate_id).await?;
+        if !newly_paid {
+            // Another payment took the invoice since it was looked up.
+            return Ok(MatchResult::closed());
+        }
     }
 
     // Link the payment row to whatever it resolved to (both optional). COALESCE
@@ -153,8 +229,8 @@ pub async fn match_payment(
     Ok(MatchResult {
         invoice_id,
         user_id,
-        amount_mismatch: None,
         newly_paid,
+        ..MatchResult::default()
     })
 }
 
@@ -166,38 +242,56 @@ fn mode_str(mode: MatchMode) -> &'static str {
     }
 }
 
+/// Turn a `(id, payable)` row into a [`Candidate`].
+fn candidate(row: Option<(String, bool)>) -> Candidate {
+    match row {
+        Some((id, true)) => Candidate::Payable(id),
+        Some((_, false)) => Candidate::Closed,
+        None => Candidate::None,
+    }
+}
+
+/// A derived key belongs to exactly one invoice, so a payment to it is for that
+/// invoice or for nothing: any state but open and unexpired is `Closed`.
 async fn resolve_derived(
     pool: &SqlitePool,
     default: &str,
     recipient_hex: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT id FROM invoice \
-         WHERE recipient_pubkey = ?1 AND status = 'open' \
-           AND COALESCE(match_mode, ?2) = 'derived' \
-         ORDER BY created_at LIMIT 1",
+) -> Result<Candidate, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, status = 'open' AND \
+             (expiry IS NULL OR expiry > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) AS payable \
+         FROM invoice \
+         WHERE recipient_pubkey = ?1 AND COALESCE(match_mode, ?2) = 'derived' \
+         ORDER BY payable DESC, created_at LIMIT 1",
     )
     .bind(recipient_hex)
     .bind(default)
     .fetch_optional(pool)
     .await
+    .map(candidate)
 }
 
+/// The oldest payable invoice with this reference, or `Closed` when the only
+/// unpaid ones have expired.
 async fn resolve_memo(
     pool: &SqlitePool,
     default: &str,
     memo: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT id FROM invoice \
-         WHERE ref = ?1 AND status = 'open' \
+) -> Result<Candidate, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, status = 'open' AND \
+             (expiry IS NULL OR expiry > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) AS payable \
+         FROM invoice \
+         WHERE ref = ?1 AND status IN ('open', 'expired') \
            AND COALESCE(match_mode, ?2) = 'memo' \
-         ORDER BY created_at LIMIT 1",
+         ORDER BY payable DESC, created_at LIMIT 1",
     )
     .bind(memo)
     .bind(default)
     .fetch_optional(pool)
     .await
+    .map(candidate)
 }
 
 async fn resolve_amount(
@@ -476,8 +570,8 @@ mod tests {
         assert_eq!(linked_invoice.as_deref(), Some(inv.id.as_str()));
         assert_eq!(linked_user.as_deref(), Some("bob"));
         // And the tenant is still credited.
-        let balances = endpub::list_with_balances(&pool).await.unwrap();
-        assert_eq!(balances[0].balance, 700);
+        let balances = endpub::list_with_balances(&pool, 10).await.unwrap();
+        assert_eq!(balances[0].pending, 700);
     }
 
     #[tokio::test]
@@ -582,10 +676,21 @@ mod tests {
         assert_eq!(result.user_id.as_deref(), Some("alice"));
         assert_eq!(result.invoice_id, None);
 
-        // The payment is credited to the user (balance reflects it).
-        let balances = endpub::list_with_balances(&pool).await.unwrap();
+        // Credited to the user, but only as pending: nothing is on chain yet.
+        let balances = endpub::list_with_balances(&pool, 10).await.unwrap();
         assert_eq!(balances[0].user_id, "alice");
-        assert_eq!(balances[0].balance, 7);
+        assert_eq!((balances[0].balance, balances[0].pending), (0, 7));
+
+        // Still pending one block short of the required depth, then balance.
+        for (depth, expected) in [(9, (0, 7)), (10, (7, 0))] {
+            sqlx::query("UPDATE payment SET status = 'confirmed', confirmations = ?1")
+                .bind(depth)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let balances = endpub::list_with_balances(&pool, 10).await.unwrap();
+            assert_eq!((balances[0].balance, balances[0].pending), expected);
+        }
     }
 
     #[tokio::test]
@@ -694,6 +799,165 @@ mod tests {
                 .status(),
             invoice::InvoiceStatus::Expired
         );
+    }
+
+    /// An invoice whose window lapsed after creation, with nobody having loaded
+    /// it since, so its row still says `open`.
+    async fn lapsed_invoice(pool: &SqlitePool, order: &str, mode: MatchMode) -> invoice::Invoice {
+        let inv = invoice::create(
+            pool,
+            new(AmountSpec::Grin(100), Some(order), Some(mode)),
+            &MASTER,
+            MASTER_PUB,
+            mode,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE invoice SET expiry = '2020-01-01T00:00:00Z' WHERE id = ?1")
+            .bind(&inv.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        inv
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_invoice_nobody_reloaded_is_refused_in_every_named_mode() {
+        for mode in [MatchMode::Derived, MatchMode::Memo] {
+            let pool = pool().await;
+            let inv = lapsed_invoice(&pool, "order-late", mode).await;
+            let recipient = inv.recipient_pubkey.clone().unwrap();
+            insert_payment(&pool, "slate-late", 100, &recipient).await;
+            let incoming = IncomingPayment {
+                slate_id: "slate-late",
+                amount: 100,
+                recipient_hex: &recipient,
+                memo: Some("order-late"),
+            };
+            let result = match_payment(&pool, mode, &incoming).await.unwrap();
+            assert!(result.invoice_closed, "{mode:?}");
+            assert_eq!(result.invoice_id, None);
+            // The same once a read has flipped the row to `expired`.
+            let inv = invoice::get(&pool, &inv.id).await.unwrap().unwrap();
+            assert_eq!(inv.status(), invoice::InvoiceStatus::Expired);
+            let result = match_payment(&pool, mode, &incoming).await.unwrap();
+            assert!(result.invoice_closed, "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fresh_invoice_for_the_same_order_wins_over_a_lapsed_one() {
+        let pool = pool().await;
+        lapsed_invoice(&pool, "order-9", MatchMode::Memo).await;
+        let fresh = invoice::create(
+            &pool,
+            new(
+                AmountSpec::Grin(100),
+                Some("order-9"),
+                Some(MatchMode::Memo),
+            ),
+            &MASTER,
+            MASTER_PUB,
+            MatchMode::Memo,
+        )
+        .await
+        .unwrap();
+        insert_payment(&pool, "slate-9", 100, MASTER_PUB).await;
+        let result = match_payment(
+            &pool,
+            MatchMode::Memo,
+            &IncomingPayment {
+                slate_id: "slate-9",
+                amount: 100,
+                recipient_hex: MASTER_PUB,
+                memo: Some("order-9"),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.invoice_id, Some(fresh.id));
+    }
+
+    #[tokio::test]
+    async fn an_expired_order_in_the_memo_never_blocks_a_tenant_payment() {
+        let pool = pool().await;
+        lapsed_invoice(&pool, "order-9", MatchMode::Memo).await;
+        let (_user, ep) = endpub::create_user(&pool, &MASTER, Some("carol".into()), None)
+            .await
+            .unwrap();
+        insert_payment(&pool, "slate-c", 5, &ep.pubkey).await;
+        let result = match_payment(
+            &pool,
+            MatchMode::Memo,
+            &IncomingPayment {
+                slate_id: "slate-c",
+                amount: 5,
+                recipient_hex: &ep.pubkey,
+                memo: Some("order-9"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!result.invoice_closed);
+        assert_eq!(result.user_id.as_deref(), Some("carol"));
+    }
+
+    #[tokio::test]
+    async fn a_payment_bound_to_an_invoice_settles_that_invoice_only() {
+        let pool = pool().await;
+        let mut ids = vec![];
+        for order in ["order-a", "order-b"] {
+            let inv = invoice::create(
+                &pool,
+                new(AmountSpec::Grin(100), Some(order), Some(MatchMode::Amount)),
+                &MASTER,
+                MASTER_PUB,
+                MatchMode::Amount,
+            )
+            .await
+            .unwrap();
+            ids.push(inv.id);
+        }
+        let pay = |slate_id, amount| IncomingPayment {
+            slate_id,
+            amount,
+            recipient_hex: MASTER_PUB,
+            memo: None,
+        };
+
+        // A wrong amount is refused rather than accepted against no order.
+        insert_payment(&pool, "slate-short", 99, MASTER_PUB).await;
+        let short = match_payment_to_invoice(&pool, &ids[1], &pay("slate-short", 99))
+            .await
+            .unwrap();
+        assert_eq!(
+            short.amount_mismatch,
+            Some(AmountMismatch {
+                expected: 100,
+                received: 99
+            })
+        );
+
+        // The exact amount settles B, not the older same-amount A.
+        insert_payment(&pool, "slate-b", 100, MASTER_PUB).await;
+        let paid = match_payment_to_invoice(&pool, &ids[1], &pay("slate-b", 100))
+            .await
+            .unwrap();
+        assert_eq!(paid.invoice_id.as_deref(), Some(ids[1].as_str()));
+        assert!(paid.newly_paid);
+        let a = invoice::get(&pool, &ids[0]).await.unwrap().unwrap();
+        assert_eq!(a.status(), invoice::InvoiceStatus::Open);
+
+        // A replay is not refused; a second payment is.
+        let replay = match_payment_to_invoice(&pool, &ids[1], &pay("slate-b", 100))
+            .await
+            .unwrap();
+        assert!(!replay.invoice_closed && !replay.newly_paid);
+        insert_payment(&pool, "slate-b2", 100, MASTER_PUB).await;
+        let second = match_payment_to_invoice(&pool, &ids[1], &pay("slate-b2", 100))
+            .await
+            .unwrap();
+        assert!(second.invoice_closed);
     }
 
     #[tokio::test]

@@ -17,7 +17,7 @@ use gp_wallet::{GpWallet, WalletError};
 use log::warn;
 use sqlx::SqlitePool;
 
-use crate::record::{persist_and_match, PersistOutcome};
+use crate::record::{persist_and_match, MatchTarget, PersistOutcome};
 
 /// Wallet + database receiver for incoming S1 slatepacks.
 pub struct WalletReceiver {
@@ -204,7 +204,7 @@ impl SlatepackReceiver for WalletReceiver {
             Some(ctx.payer_hex),
             ctx.recipient_hex,
             ctx.memo,
-            self.default_mode,
+            MatchTarget::Infer(self.default_mode),
             self.webhook.as_ref(),
         )
         .await
@@ -238,6 +238,13 @@ impl SlatepackReceiver for WalletReceiver {
                     mismatch.received, mismatch.expected
                 )));
             }
+            // Same treatment for an expired or already paid invoice: no S2 goes
+            // back, so the payer is not charged for an order that is closed.
+            Ok(PersistOutcome::InvoiceClosed) => {
+                return Err(ReceiveError::Rejected(
+                    "the invoice has expired or is already paid".into(),
+                ));
+            }
         }
 
         Ok(ReceivedPayment {
@@ -248,10 +255,13 @@ impl SlatepackReceiver for WalletReceiver {
     }
 
     async fn mark_replied(&self, slate_id: &str) {
-        if let Err(e) = sqlx::query("UPDATE payment SET status = 'replied' WHERE slate_id = ?1")
-            .bind(slate_id)
-            .execute(&self.pool)
-            .await
+        if let Err(e) = sqlx::query(
+            // Only from `received`: never step a confirmed payment back.
+            "UPDATE payment SET status = 'replied' WHERE slate_id = ?1 AND status = 'received'",
+        )
+        .bind(slate_id)
+        .execute(&self.pool)
+        .await
         {
             warn!("payment status update failed for {slate_id}: {e}");
         }

@@ -69,6 +69,7 @@ struct BalanceRow {
     npub: String,
     epoch: i64,
     balance_grin: String,
+    pending_grin: String,
 }
 
 #[derive(Template)]
@@ -99,7 +100,7 @@ async fn dashboard(
         return HttpResponse::Unauthorized().body("unauthorized");
     }
     let payments = recent_payment_rows(pool.get_ref()).await;
-    let balances = balance_rows(pool.get_ref()).await;
+    let balances = balance_rows(pool.get_ref(), cfg.get_ref()).await;
     // Pending = still being retried. Dead-lettered ones are counted separately:
     // they are not "in progress", they are waiting for a human.
     let pending_webhooks: i64 = sqlx::query_scalar(
@@ -160,8 +161,8 @@ async fn recent_payment_rows(pool: &SqlitePool) -> Vec<PaymentRow> {
         .collect()
 }
 
-async fn balance_rows(pool: &SqlitePool) -> Vec<BalanceRow> {
-    endpub::list_with_balances(pool)
+async fn balance_rows(pool: &SqlitePool, cfg: &Config) -> Vec<BalanceRow> {
+    endpub::list_with_balances(pool, cfg.confirmations_required)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -170,6 +171,7 @@ async fn balance_rows(pool: &SqlitePool) -> Vec<BalanceRow> {
             npub: npub_of_hex(&b.endpub),
             epoch: b.epoch,
             balance_grin: nanogrin_to_grin(b.balance.max(0) as u64),
+            pending_grin: nanogrin_to_grin(b.pending.max(0) as u64),
         })
         .collect()
 }
@@ -271,7 +273,7 @@ async fn list_users(
     if !is_admin(&req, cfg.get_ref()) {
         return deny();
     }
-    let balances = endpub::list_with_balances(pool.get_ref())
+    let balances = endpub::list_with_balances(pool.get_ref(), cfg.confirmations_required)
         .await
         .unwrap_or_default();
     let list: Vec<_> = balances
@@ -280,6 +282,7 @@ async fn list_users(
             serde_json::json!({
                 "user_id": b.user_id, "epoch": b.epoch,
                 "endpub": b.endpub, "npub": npub_of_hex(&b.endpub), "balance": b.balance,
+                "pending": b.pending,
             })
         })
         .collect();

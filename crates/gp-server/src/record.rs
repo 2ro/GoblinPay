@@ -4,7 +4,9 @@
 
 use gp_core::config::MatchMode;
 use gp_core::invoice;
-use gp_core::matching::{match_payment, AmountMismatch, IncomingPayment, MatchResult};
+use gp_core::matching::{
+    match_payment, match_payment_to_invoice, AmountMismatch, IncomingPayment, MatchResult,
+};
 use gp_core::webhook::{enqueue, WebhookPayload};
 use gp_wallet::{GpWallet, Received};
 use log::{error, warn};
@@ -20,6 +22,19 @@ pub enum PersistOutcome {
     /// invoice is left open, and no webhook is enqueued. Carries the exact
     /// figures (nanogrin) so the caller can tell the payer what to send.
     Rejected(AmountMismatch),
+    /// The payment is for an invoice that has expired or was already paid by
+    /// another payment. Refused the same way: nothing is persisted.
+    InvoiceClosed,
+}
+
+/// How a payment finds its invoice.
+#[derive(Debug, Clone, Copy)]
+pub enum MatchTarget<'a> {
+    /// Work it out from the receiving identity, memo and amount; the mode is
+    /// the global default for invoices without their own.
+    Infer(MatchMode),
+    /// This invoice id: the payer paid on that invoice's own checkout page.
+    Invoice(&'a str),
 }
 
 /// Insert the payment row, resolve it to an invoice/user, and enqueue the
@@ -27,12 +42,14 @@ pub enum PersistOutcome {
 /// errors never fail the caller: the money is already in hand, so they are
 /// logged and swallowed.
 ///
-/// Two hard stops:
+/// Three hard stops:
 ///
 /// * the amount-binding guard: if the payment resolves to an invoice whose
 ///   exact expected amount it does not pay, the just-inserted payment row is
 ///   removed and [`PersistOutcome::Rejected`] is returned, so the invoice never
 ///   flips paid on an under- or overpayment;
+/// * a payment for an invoice that can no longer be paid is undone the same way
+///   and returned as [`PersistOutcome::InvoiceClosed`];
 /// * a payment that could not be RECORDED returns `Err`. Only a duplicate id
 ///   (the same slate received twice) is benign there: the row is already
 ///   present, so matching still has something to link. Any other insert error
@@ -44,7 +61,7 @@ pub async fn persist_and_match(
     payer_hex: Option<&str>,
     recipient_hex: &str,
     memo: Option<&str>,
-    default_mode: MatchMode,
+    target: MatchTarget<'_>,
     webhook: Option<&(String, String)>,
 ) -> Result<PersistOutcome, sqlx::Error> {
     let inserted = sqlx::query(
@@ -63,6 +80,7 @@ pub async fn persist_and_match(
     .bind(recipient_hex)
     .execute(pool)
     .await;
+    let newly_recorded = inserted.is_ok();
     if let Err(e) = inserted {
         if !is_duplicate_slate(&e) {
             // Nothing was recorded: a disk fault, a locked database, schema
@@ -80,18 +98,17 @@ pub async fn persist_and_match(
         );
     }
 
-    let matched = match match_payment(
-        pool,
-        default_mode,
-        &IncomingPayment {
-            slate_id: &received.slate_id,
-            amount: received.amount,
-            recipient_hex,
-            memo,
-        },
-    )
-    .await
-    {
+    let incoming = IncomingPayment {
+        slate_id: &received.slate_id,
+        amount: received.amount,
+        recipient_hex,
+        memo,
+    };
+    let matched = match target {
+        MatchTarget::Infer(default_mode) => match_payment(pool, default_mode, &incoming).await,
+        MatchTarget::Invoice(id) => match_payment_to_invoice(pool, id, &incoming).await,
+    };
+    let matched = match matched {
         Ok(result) => result,
         Err(e) => {
             warn!("matching failed for {}: {e}", received.slate_id);
@@ -103,18 +120,20 @@ pub async fn persist_and_match(
     // wrong amount. Undo the record (nothing is persisted for a rejected
     // payment) and return the mismatch without notifying the store.
     if let Some(mismatch) = matched.amount_mismatch {
-        if let Err(e) = sqlx::query("DELETE FROM payment WHERE id = ?1")
-            .bind(&received.slate_id)
-            .execute(pool)
-            .await
-        {
-            warn!("payment record delete for {}: {e}", received.slate_id);
-        }
+        undo_record(pool, &received.slate_id, newly_recorded).await;
         warn!(
             "rejected {}: pays {} nanogrin, invoice expects {} nanogrin",
             received.slate_id, mismatch.received, mismatch.expected
         );
         return Ok(PersistOutcome::Rejected(mismatch));
+    }
+    if matched.invoice_closed {
+        undo_record(pool, &received.slate_id, newly_recorded).await;
+        warn!(
+            "refused {}: its invoice has expired or is already paid",
+            received.slate_id
+        );
+        return Ok(PersistOutcome::InvoiceClosed);
     }
 
     if let Some((url, _secret)) = webhook {
@@ -140,6 +159,21 @@ pub async fn persist_and_match(
     }
 
     Ok(PersistOutcome::Matched(matched))
+}
+
+/// Remove the row a refused payment just inserted. A row that was already there
+/// records an earlier, accepted payment and is left alone.
+async fn undo_record(pool: &SqlitePool, slate_id: &str, newly_recorded: bool) {
+    if !newly_recorded {
+        return;
+    }
+    if let Err(e) = sqlx::query("DELETE FROM payment WHERE id = ?1")
+        .bind(slate_id)
+        .execute(pool)
+        .await
+    {
+        warn!("payment record delete for {slate_id}: {e}");
+    }
 }
 
 /// Whether an insert failure is just this slate arriving twice.
@@ -312,7 +346,16 @@ mod tests {
     }
 
     async fn record(pool: &SqlitePool, r: &Received) -> Result<PersistOutcome, sqlx::Error> {
-        persist_and_match(pool, r, None, "", None, MatchMode::Amount, None).await
+        persist_and_match(
+            pool,
+            r,
+            None,
+            "",
+            None,
+            MatchTarget::Infer(MatchMode::Amount),
+            None,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -352,6 +395,48 @@ mod tests {
             !is_duplicate_slate(&err),
             "and must not be classed as a duplicate: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_paste_on_one_invoice_never_settles_another() {
+        let pool = pool().await;
+        let older = grin1_invoice(&pool, 1_000_000_000, "slate-i1-a").await;
+        let page = grin1_invoice(&pool, 1_000_000_000, "slate-i1-b").await;
+        let paste = |slate: &str, amount| {
+            let (pool, page, r) = (pool.clone(), page.clone(), received(slate, amount));
+            async move {
+                let target = MatchTarget::Invoice(&page);
+                persist_and_match(&pool, &r, None, "", None, target, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        let rows = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM payment")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        assert!(matches!(
+            paste("slate-short", 999_999_999).await,
+            PersistOutcome::Rejected(_)
+        ));
+        assert_eq!(rows().await, 0, "a refused payment leaves no record");
+
+        match paste("slate-ok", 1_000_000_000).await {
+            PersistOutcome::Matched(m) => assert_eq!(m.invoice_id, Some(page.clone())),
+            other => panic!("expected a match, got {other:?}"),
+        }
+        let older = invoice::get(&pool, &older).await.unwrap().unwrap();
+        assert_eq!(older.status(), invoice::InvoiceStatus::Open);
+
+        // A second payment is refused and does not disturb the first's record.
+        assert!(matches!(
+            paste("slate-two", 1_000_000_000).await,
+            PersistOutcome::InvoiceClosed
+        ));
+        assert_eq!(rows().await, 1);
     }
 
     #[tokio::test]

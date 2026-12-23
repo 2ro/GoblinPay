@@ -4,7 +4,8 @@
 //!
 //! Derived child secrets are never stored: the directory keeps a periodically
 //! refreshed snapshot of `pubkey -> secret` computed on the fly from the open
-//! derived invoices and the watched endpubs (current + overlap epochs). The
+//! derived invoices, the watched endpubs (current + overlap epochs), and any
+//! identity that still owes a payer its reply. The
 //! same maintenance tick advances endpub rotation, so the watch set rolls
 //! forward with the users' clocks.
 
@@ -75,8 +76,11 @@ fn master_secret(master: &Keys) -> [u8; 32] {
     master.secret_key().to_secret_bytes()
 }
 
-/// Rebuild the derived-identity snapshot from the open derived invoices and the
-/// watched endpubs (current + `overlap` epochs).
+/// Rebuild the derived-identity snapshot from the open derived invoices, the
+/// watched endpubs (current + `overlap` epochs), and every derived identity
+/// with a payment whose S2 reply has not gone out yet. The last group matters
+/// because receiving a payment closes its invoice: without it the key needed to
+/// re-send a lost reply would be gone exactly when it is needed.
 pub async fn build_snapshot(
     pool: &SqlitePool,
     master: &Keys,
@@ -86,7 +90,7 @@ pub async fn build_snapshot(
     let sk = master_secret(master);
     let mut map = HashMap::new();
 
-    // Open, derived-mode invoices: recompute each child secret from its id.
+    // Open or reply-owing derived-mode invoices: recompute each child secret from its id.
     let default = match default_mode {
         MatchMode::Memo => "memo",
         MatchMode::Derived => "derived",
@@ -94,7 +98,9 @@ pub async fn build_snapshot(
     };
     let derived_invoices: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT id, recipient_pubkey FROM invoice \
-         WHERE status = 'open' AND COALESCE(match_mode, ?1) = 'derived'",
+         WHERE COALESCE(match_mode, ?1) = 'derived' AND (status = 'open' \
+           OR recipient_pubkey IN (SELECT recipient FROM payment WHERE status = 'received' \
+                AND payer IS NOT NULL AND s2_armor IS NOT NULL))",
     )
     .bind(default)
     .fetch_all(pool)
@@ -116,6 +122,21 @@ pub async fn build_snapshot(
             }
         }
         Err(e) => warn!("directory: endpub scan failed: {e}"),
+    }
+    // Endpubs rotated past the watch window that still owe a reply.
+    let owing: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT user_id, epoch, pubkey FROM endpub_assignment \
+         WHERE pubkey IN (SELECT recipient FROM payment WHERE status = 'received' \
+           AND payer IS NOT NULL AND s2_armor IS NOT NULL)",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        warn!("directory: reply-owing endpub scan failed: {e}");
+        vec![]
+    });
+    for (user_id, epoch, pubkey) in owing {
+        map.insert(pubkey, derive::endpub_secret(&sk, &user_id, epoch));
     }
     map
 }
@@ -148,4 +169,81 @@ pub fn spawn_maintenance(
             actix_web::rt::time::sleep(REFRESH_INTERVAL).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::{persist_and_match, MatchTarget};
+    use gp_core::invoice::{self, AmountSpec, NewInvoice};
+    use gp_wallet::Received;
+
+    async fn pay(pool: &SqlitePool, slate_id: &str, recipient: &str) {
+        let received = Received {
+            slate_id: slate_id.into(),
+            amount: 100,
+            s2_armor: "BEGINSLATEPACK. s2. ENDSLATEPACK.".into(),
+            kernel_excess: "08".repeat(33),
+            proof: None,
+        };
+        let target = MatchTarget::Infer(MatchMode::Derived);
+        persist_and_match(pool, &received, Some("aa"), recipient, None, target, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_identity_is_kept_until_its_reply_has_gone_out() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        gp_core::db::MIGRATOR.run(&pool).await.unwrap();
+        let master = Keys::generate();
+        let sk = master_secret(&master);
+
+        let inv = invoice::create(
+            &pool,
+            NewInvoice {
+                order_ref: None,
+                amount: AmountSpec::Grin(100),
+                memo: None,
+                match_mode: Some(MatchMode::Derived),
+                expiry_secs: None,
+            },
+            &sk,
+            &master.public_key().to_hex(),
+            MatchMode::Derived,
+        )
+        .await
+        .unwrap();
+        let invoice_key = inv.recipient_pubkey.unwrap();
+        // An endpub that rotates out of a zero-length overlap window.
+        let (_, endpub) = endpub::create_user(&pool, &sk, Some("bob".into()), None)
+            .await
+            .unwrap();
+        endpub::rotate(&pool, &sk, "bob").await.unwrap();
+
+        pay(&pool, "slate-inv", &invoice_key).await;
+        pay(&pool, "slate-user", &endpub.pubkey).await;
+        let paid = invoice::get(&pool, &inv.id).await.unwrap().unwrap();
+        assert_eq!(paid.status(), invoice::InvoiceStatus::Paid);
+
+        // Both replies are still owed, so both keys resolve, to the right secret.
+        let snap = build_snapshot(&pool, &master, MatchMode::Memo, 0).await;
+        for key in [&invoice_key, &endpub.pubkey] {
+            let keys = keys_from_secret(snap.get(key).expect("still held")).unwrap();
+            assert_eq!(&keys.public_key().to_hex(), key);
+        }
+
+        // Once they are out, the identities are retired as before.
+        sqlx::query("UPDATE payment SET status = 'replied'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let snap = build_snapshot(&pool, &master, MatchMode::Memo, 0).await;
+        assert!(!snap.contains_key(&invoice_key));
+        assert!(!snap.contains_key(&endpub.pubkey));
+    }
 }

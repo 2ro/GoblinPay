@@ -9,7 +9,7 @@
 //! No UI, no contacts, no relay-pool gist (G10 is pending): the relay set is
 //! configuration plus defaults.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +35,13 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(40);
 /// (`REFRESH_INTERVAL` in gp-server) so a newly derived invoice key is picked up
 /// within roughly one rebuild + one refresh tick, without a service restart.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// First wait before re-sending an undelivered reply; doubles per attempt.
+const RESEND_BASE_SECS: i64 = 60;
+/// Longest wait between two re-sends of the same reply.
+const RESEND_MAX_SECS: i64 = 3_600;
+/// Re-sends per tick. Each can wait on slow relays, and the loop that receives
+/// new payments is the one doing the waiting.
+const RESEND_PER_TICK: usize = 3;
 /// Stable subscription id for the gift-wrap watch, so each refresh REPLACES the
 /// prior filter (rather than piling up subscriptions) and reconnects resend the
 /// latest key set.
@@ -224,7 +231,8 @@ pub async fn run<R: SlatepackReceiver>(
 
     // Re-dispatch stored replies that never verifiably left (crash between
     // receive_tx and the reply send) before processing anything new.
-    reconcile(&client, &ingest, &opts.relays).await;
+    let mut resend = ResendSchedule::default();
+    reconcile(&client, &ingest, &opts.relays, &mut resend, usize::MAX).await;
 
     // Catch-up + live subscription for gift wraps addressed to any identity we
     // watch: the master, plus per-invoice (matching mode 2) and per-user (5b)
@@ -290,6 +298,9 @@ pub async fn run<R: SlatepackReceiver>(
                     );
                     handle(&client, &ingest, &keys, &opts.notify, &event, &opts.relays).await;
                 }
+                // Replies that failed to send get another go here, not only at
+                // the next boot.
+                reconcile(&client, &ingest, &opts.relays, &mut resend, RESEND_PER_TICK).await;
                 refresh_subscription(
                     &client,
                     &ingest,
@@ -440,8 +451,8 @@ async fn handle<R: SlatepackReceiver>(
             if deliver_reply(client, &reply, own_relays).await {
                 ingest.receiver().mark_replied(&slate_id).await;
             } else {
-                // Left in status 'received': the boot-time reconcile (or a
-                // restart) re-sends it. The payment itself is safe in the
+                // Left in status 'received': the reconcile pass on the refresh
+                // tick (and at boot) re-sends it. The payment itself is safe in the
                 // wallet either way.
                 warn!("nostr: S2 reply dispatch failed for slate {slate_id}, will reconcile");
             }
@@ -627,19 +638,62 @@ async fn publish_inbox(client: &Client, keys: &Keys, relays: &[String]) {
     }
 }
 
+/// When each undelivered reply may next be re-sent, so one unreachable payer is
+/// retried ever more slowly instead of on every tick.
+#[derive(Debug, Default)]
+struct ResendSchedule {
+    /// Slate id -> (failed attempts, unix second the next one is due).
+    entries: HashMap<String, (u32, i64)>,
+}
+
+impl ResendSchedule {
+    /// The slates to try now: at most `limit`, longest overdue first. Also
+    /// forgets every slate that is no longer waiting.
+    fn due(&mut self, waiting: &[String], now: i64, limit: usize) -> HashSet<String> {
+        let live: HashSet<&String> = waiting.iter().collect();
+        self.entries.retain(|id, _| live.contains(id));
+        let mut due: Vec<(i64, &String)> = waiting
+            .iter()
+            .map(|id| (self.entries.get(id).map_or(0, |(_, at)| *at), id))
+            .filter(|(at, _)| *at <= now)
+            .collect();
+        due.sort_unstable();
+        due.into_iter()
+            .take(limit)
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
+    /// Record a failed attempt and push the next one back.
+    fn failed(&mut self, slate_id: &str, now: i64) {
+        let entry = self.entries.entry(slate_id.to_string()).or_insert((0, 0));
+        let wait = (RESEND_BASE_SECS << entry.0.min(10)).min(RESEND_MAX_SECS);
+        *entry = (entry.0 + 1, now + wait);
+    }
+}
+
 /// Re-dispatch stored S2 replies that never verifiably left (Goblin's
 /// reconcile, narrowed to the one message type a till sends).
 async fn reconcile<R: SlatepackReceiver>(
     client: &Client,
     ingest: &Ingest<R>,
     own_relays: &[String],
+    schedule: &mut ResendSchedule,
+    limit: usize,
 ) {
-    for pending in ingest.receiver().unreplied().await {
+    let unreplied = ingest.receiver().unreplied().await;
+    let waiting: Vec<String> = unreplied.iter().map(|p| p.slate_id.clone()).collect();
+    let due = schedule.due(&waiting, unix_time(), limit);
+    for pending in unreplied {
+        if !due.contains(&pending.slate_id) {
+            continue;
+        }
         let Ok(payer) = PublicKey::from_hex(&pending.payer_hex) else {
             warn!(
                 "nostr: reconcile skipped slate {} (bad payer key)",
                 pending.slate_id
             );
+            schedule.failed(&pending.slate_id, unix_time());
             continue;
         };
         // Rebuild the identity that received it, so the re-dispatched reply is
@@ -649,6 +703,7 @@ async fn reconcile<R: SlatepackReceiver>(
                 "nostr: reconcile skipped slate {} (unwatched recipient)",
                 pending.slate_id
             );
+            schedule.failed(&pending.slate_id, unix_time());
             continue;
         };
         info!(
@@ -658,6 +713,8 @@ async fn reconcile<R: SlatepackReceiver>(
         let reply = ingest.build_reply(from, payer, &pending.s2_armor);
         if deliver_reply(client, &reply, own_relays).await {
             ingest.receiver().mark_replied(&pending.slate_id).await;
+        } else {
+            schedule.failed(&pending.slate_id, unix_time());
         }
     }
 }
@@ -748,6 +805,32 @@ mod tests {
     use nostr_sdk::JsonUtil;
 
     use super::*;
+
+    #[test]
+    fn failed_replies_are_resent_with_backoff() {
+        let mut s = ResendSchedule::default();
+        let waiting: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        // Everything is due at first, but only `limit` per pass.
+        assert_eq!(s.due(&waiting, 1_000, 2).len(), 2);
+        assert_eq!(s.due(&waiting, 1_000, usize::MAX).len(), 3);
+
+        // A failure waits a minute, then two, while the others stay due.
+        s.failed("a", 1_000);
+        assert!(!s.due(&waiting, 1_059, 9).contains("a"));
+        assert!(s.due(&waiting, 1_059, 9).contains("b"));
+        assert!(s.due(&waiting, 1_060, 9).contains("a"));
+        s.failed("a", 1_060);
+        assert!(!s.due(&waiting, 1_179, 9).contains("a"));
+        assert!(s.due(&waiting, 1_180, 9).contains("a"));
+
+        // The wait is capped, and a delivered reply is forgotten.
+        for _ in 0..40 {
+            s.failed("a", 2_000);
+        }
+        assert!(s.due(&waiting, 2_000 + RESEND_MAX_SECS, 9).contains("a"));
+        s.due(&waiting[1..], 2_000, 9);
+        assert!(s.entries.is_empty());
+    }
 
     #[test]
     fn notification_dm_text() {

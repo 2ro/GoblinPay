@@ -580,7 +580,8 @@ async fn manual_slatepack(
                         None,
                         inv.recipient_pubkey.as_deref().unwrap_or_default(),
                         inv.order_ref.as_deref(),
-                        cfg.match_mode,
+                        // This page's invoice, never one inferred from the amount.
+                        crate::record::MatchTarget::Invoice(&inv.id),
                         webhook.as_ref(),
                     )
                     .await
@@ -618,6 +619,10 @@ async fn manual_slatepack(
                                     .into(),
                                 received.s2_armor,
                             )
+                        }
+                        // Expired, or paid another way, since the page was read.
+                        Ok(crate::record::PersistOutcome::InvoiceClosed) => {
+                            (false, CLOSED_INVOICE_REJECT.into(), String::new())
                         }
                         // Amount-binding guard: the slatepack pays the wrong amount.
                         // Nothing was recorded and the invoice stays open; tell the
